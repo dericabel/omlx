@@ -15,11 +15,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 from mlx.utils import tree_flatten
+from omlx.cache.type_handlers import SizedArraysCache
 from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import qwen3, qwen3_5
-from mlx_lm.models.cache import KVCache, make_prompt_cache
+from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
@@ -6122,14 +6123,16 @@ def test_vector_commit_matches_scalar_states_and_ordinary_tokens(monkeypatch):
 @pytest.mark.parametrize("batch_size", [2, 4])
 @pytest.mark.parametrize("late_join", [False, True])
 @pytest.mark.parametrize("kv_step", [256, 4])
+@pytest.mark.parametrize("restored", [False, True])
 def test_lm_vector_rollback_matches_scalar_rows_and_ordinary_tokens(
-    monkeypatch, batch_size, late_join, kv_step
+    monkeypatch, batch_size, late_join, kv_step, restored
 ):
     """mlx-lm Qwen3.5 keeps its merged cache in place on ragged acceptance.
 
     Each row of the vector rollback must equal a private scalar
     ``mtp_partial_rollback`` of that row, and batched Lightning MTP must emit
     the ordinary-decode tokens. A small KV step exercises padding compaction.
+    ``restored`` wraps GatedDeltaNet state as a prefix-cache restore does.
     """
     from mlx_lm.models.cache import BatchKVCache
 
@@ -6146,6 +6149,8 @@ def test_lm_vector_rollback_matches_scalar_rows_and_ordinary_tokens(
         mx.random.seed(191)
         model = _model("qwen")
         mx.eval(model.parameters())
+        if restored:
+            _wrap_gdn_caches_as_restored(monkeypatch, model)
         prompts = [
             [3, 4, 5, 6, 7],
             [3, 6, 7, 8, 4, 5, 6],
@@ -6158,8 +6163,10 @@ def test_lm_vector_rollback_matches_scalar_rows_and_ordinary_tokens(
         model._omlx_mtp_decode_enabled = True
         original = model.mtp_batch_rollback
         checked = []
+        wrapped = []
 
         def rollback(cache, accepted, num_drafts):
+            wrapped.append(any(type(c) is SizedArraysCache for c in cache))
             size = num_drafts + 1
             cases = [
                 [0] * len(accepted),
@@ -6189,6 +6196,7 @@ def test_lm_vector_rollback_matches_scalar_rows_and_ordinary_tokens(
         assert actual == expected
         assert any(len(values) == batch_size for values in checked)
         assert any(len(set(values)) > 1 for values in checked)
+        assert any(wrapped) is restored
     finally:
         mlx_lm_mtp.set_mtp_active(previous)
         mlx_lm_mtp.set_mtp_depth(previous_depth)
@@ -6196,7 +6204,10 @@ def test_lm_vector_rollback_matches_scalar_rows_and_ordinary_tokens(
 
 @pytest.mark.parametrize("batch_size", [2, 4])
 @pytest.mark.parametrize("late_join", [False, True])
-def test_lm_batch_priming_shares_one_forward(monkeypatch, batch_size, late_join):
+@pytest.mark.parametrize("restored", [False, True])
+def test_lm_batch_priming_shares_one_forward(
+    monkeypatch, batch_size, late_join, restored
+):
     """mlx-lm Qwen3.5 primes fresh Lightning MTP rows in one shared forward.
 
     The per-row fallback extracts every row cache, runs one forward per row
@@ -6213,6 +6224,8 @@ def test_lm_batch_priming_shares_one_forward(monkeypatch, batch_size, late_join)
         mx.random.seed(207)
         model = _model("qwen")
         mx.eval(model.parameters())
+        if restored:
+            _wrap_gdn_caches_as_restored(monkeypatch, model)
         prompts = [
             [3, 4, 5, 6, 7],
             [3, 6, 7, 8, 4, 5, 6],
@@ -6226,8 +6239,12 @@ def test_lm_batch_priming_shares_one_forward(monkeypatch, batch_size, late_join)
 
         original = bg._initial_batch_forward
         shared = []
+        wrapped = []
 
         def spy(gen_batch):
+            wrapped.append(
+                any(type(c) is SizedArraysCache for c in gen_batch.prompt_cache)
+            )
             result = original(gen_batch)
             shared.append(result is not None)
             return result
@@ -6235,6 +6252,7 @@ def test_lm_batch_priming_shares_one_forward(monkeypatch, batch_size, late_join)
         monkeypatch.setattr(bg, "_initial_batch_forward", spy)
         actual, _ = generate(model, prompts, limits, late_join=late_join)
         assert any(shared), "fresh mlx-lm rows must prime in one shared forward"
+        assert any(wrapped) is restored
 
         monkeypatch.setattr(bg, "_initial_batch_forward", lambda gen_batch: None)
         fallback, _ = generate(model, prompts, limits, late_join=late_join)
@@ -6242,6 +6260,18 @@ def test_lm_batch_priming_shares_one_forward(monkeypatch, batch_size, late_join)
     finally:
         mlx_lm_mtp.set_mtp_active(previous)
         mlx_lm_mtp.set_mtp_depth(previous_depth)
+
+
+def _wrap_gdn_caches_as_restored(monkeypatch, model):
+    make_cache = model.make_cache
+    monkeypatch.setattr(
+        model,
+        "make_cache",
+        lambda: [
+            SizedArraysCache(c, 0) if type(c) is ArraysCache else c
+            for c in make_cache()
+        ],
+    )
 
 
 def _no_whole_cache_copy(value, *args, **kwargs):

@@ -20,6 +20,7 @@ except ImportError:
     vlm_cache = None
     SpeculativeCacheTransaction = ()
 
+from ...cache.type_handlers import SizedArraysCache
 from . import batch_generator as bg
 from . import batched_head
 
@@ -27,6 +28,9 @@ logger = logging.getLogger(__name__)
 
 
 def _supports_batch_rollback(cache):
+    if type(cache) is SizedArraysCache:
+        # Prefix-cache restores wrap mlx-lm GDN state; the wrapper forwards all access.
+        return type(cache._inner) is ArraysCache
     if type(cache) is CacheList or (
         vlm_cache is not None and type(cache) is vlm_cache.CacheList
     ):
